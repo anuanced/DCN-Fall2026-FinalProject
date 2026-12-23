@@ -1,0 +1,22 @@
+DCN Fall 2026 - Assignment 8: Final Project - Vulnerabilities
+CSCI-GA.2262-001, Data Communications and Networks
+Team Members:
+Tanvi Patel (N10535701)
+Nynitha Reddy (N11478909)
+Anusha Thosar (N19503206)
+
+1) PART 3 - SHORTEST PATH SWITCHING
+
+- The controller learns a host’s IP only from the host’s initial arping or from an ARP request that ArpServer cannot answer, because ArpServer stops the requests it answers before they reach the device manager. Should a host fail to send an initial "announcement" then no routes are set up for that host and it cannot be reached until it re-announces. During testing we saw 66% and 50% packet loss until hosts re-announced using arping. Solution: Allow device manager to process ARP prior to ArpServer blocking these packets; also regularly check IDeviceService for hosts with known IPs and add routes for any host for which routes have not been installed.
+
+- Switches forward packets based solely on destination MAC addresses. Any host may transmit packets using another host’s MAC address and cause the controller to think that host has relocated (deviceMoved). All routes to that host are then reprogrammmed to send to the malicious host which then intercepts packets destined for the original host. Solution: associate both MAC and IP addresses with specific switch ports (either statically or using port security) and disregard relocations which do not correspond to these associations.
+
+- Each switch and link change causes all hosts on all switches to have their rules removed and reprogrammed. Continual flapping of a link (and/or numerous hosts on a big network) leads to a flurry of flow-mod messages and periods during which some rules are absent. Solution: re-calculate just those paths which used the affected link and control re-calculation rate.
+
+2) PART 4 - LOAD BALANCER
+
+- All TCP SYN packets destined for virtual IPs which do not correspond to any connection rule are sent to the controller. For each such packet, the controller adds two rules. An attacker can then send multiple SYN packets (using different source ports and/or fake source addresses) to swamp the controler and fill the switch flow table (rules are deleted after 20s of inactivity). Solution: Limit packets received from each source and restrict the maximum number of connection rules stored by each switch. Alternatively, use SYN cookies on the controller.
+
+- The round-robin algorithm continues to select servers in turn even if they are not functioning. Therefore half of all new connections to10.0.100.1 would fail if either h2 or h3 ceased to function. Further, until the controller has learnt the MAC address of a particular server, getHostMACAddress returns a null value and the SYN is dropped without a reset, and the client's retry goes to the next server. Solution: Monitor server status (for failed connections and/or regular checks) and avoid using non-functional and unrecognised servers.
+
+- While the controller does add rules, it does not pass the initial SYN packet. As a result, clients re-transmit their first SYN packet (every ~1 second) until a connection is established. Solution: Following rule addition, send a packet-out to the switch specifying OFPP_TABLE so that the initial SYN packet is passed and processed by the newly added rules.

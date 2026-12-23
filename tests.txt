@@ -1,0 +1,111 @@
+DCN Fall 2026 - Assignment 8: Final Project - Testing and Debugging
+CSCI-GA.2262-001, Data Communications and Networks
+Team Members:
+Nynitha Reddy (N11478909)
+Anusha Thosar (N19503206)
+Tanvi Patel (N10535701)
+
+1) TEST ENVIRONMENT:
+  - Course Mininet_VM (Ubuntu 14.04) in Oracle VirtualBox 7.2, accessed over SSH from Windows (host-only adapter, 192.168.56.101).
+  - Open vSwitch 2.0.2, OpenFlow 1.3, Floodlight (floodlight-plus)
+  - Three terminals: controller (Floodlight log), Mininet CLI, and a shell for ovs-ofctl
+  - Procedure for every run: start Floodlight, wait for "Listening for switch connections on ...:6633", thne start Mininet; "sudo mn -c" and a controller restart between topologies.
+
+Tests marked [spec] come from the project specification (sections 3.3 and 4.3); tests marked [self] are extra checks we added.
+
+2) PART 3 - SHORTEST PATH SWITCHING
+
+2.1 Tests and Results
+
+                     Test                                                                                                              Result
+                  ------------                                                                                                     ----------------
+[spec]  ant build in ~/openflow                                                                                                 BUILD SUCCESSFUL
+
+[spec]  triangle: pingall                                                                                                       0% dropped (6/6)
+
+[spec]  triangle: link s1 s2 down, then pingall                                                                    0% dropped (6/6), traffic rerouted through s3
+
+[spec]  mesh,5: pingall                                                                                                         0% dropped (20/20)
+
+[spec]  someloops (6 switches, 4 hosts): pingall                                                                                0% dropped (12/12)
+
+[spec]  tree,2 (3 switches, 4 hosts): pingall                                                                               0% dropped (12/12) (after fix, 2.3)
+
+[spec]  ovs-ofctl dump-flows s1                                                                                     one rule per host: ip,dl_dst=<MAC> actions=output:<N>
+
+[self] controller log                                                                        "Host hN added" and "Installed routes to host hN" for every host; "Removed/Installed routes"                                                    
+                                                                                                                                  on every link update
+
+[spec]  triangle: link s1 h1 down, then pingall                                                                     only h1 unreachable; h2 <-> h3 still reach each other
+
+[spec]  triangle: link s1 h1 up, arping h1, then pingall                                                                         0% dropped (6/6)
+
+[spec]  mesh,5: sudo ovs-vsctl del-br s5, then pingall                                                          only h5 unreachable; all other pairs still reach each other
+
+Topologies with loops (triangle, mesh,5, someloops) are included, as the spec requires, and none of them showed loops or packet storms. The event handlers were also exercised: a host link going down removes that host's routes, bringing it back up (and re-announcing the host) restores them, and removing a switch recomputes routes around it.
+
+2.2 Debugging method:
+- pingall to find which host pairs fail.
+- Flodlight log to see which hosts the controller has learned and when routes are installed/removed.
+  - dump-flows on individual switches to check the installed rules.
+  - net (Mininet) to check host/switch/port wiring.
+
+2.3 Problem found: hosts not discovered:
+- First triangle run gave 66% dropped - only h2 <-> h3 worked. After a restart, 100% dropped. Later, tree,2 gave 50% dropped (h3 unreachable).
+
+- Investigation (Floodlight log): the routing code installed routes immediately for every host the controller knew about, but h1 (first run) and h3 (later runs) never appeared in "Host hN added". h2 and h3 kept sending ARP requests for 10.0.0.1 and ArpServer never replied, because Floodlight's device manager did not know that IP either.
+
+- Cause: The IP address of hosts is learnt either by each host broadcasting a gratuitous arping (when run_mininet.py instructs them to) or by sending an ARP request which ArpServer fails to respond to. When ArpServer does respond to an ARP request then Command.STOP is returned and neither the device manager nor any other component receives this packet hence the source IP address is never learnt. During the first execution, switch s1 was disconnected and then reconnected whilst Mininet initialised. As a result, h1’s initial arping was missed. On the second execution however, the controller took around 50 seconds to initialise and the switches then connected after Mininet had already broadcast its arping packets.
+
+- Fix (procedure, not a code change):
+* Start the controller fully before Mininet; clean up with mn -c.
+* Re-announce hosts when needed: mininet> hN arping -c 2 -A -I hN-eth0 10.0.0.N or for all hosts: mininet> py [h.cmd('arping -c 2 -A -I %s-eth0 %s' % (h.name, h.IP())) for h in net.hosts]
+* Result: triangle 0% dropped; tree,2 went from 50% to 0% dropped after re-announcing h3.
+
+3) PART 4 - LOAD BALANCER
+
+All Part 4 tests used tooology single,6 with loadbalancer.prop: 10.0.100.1 -> h2, h3 and 10.0.110.1 -> h4, h6.
+
+3.1 Tests and Results
+
+                     Test                                                                                                              Result
+                  ------------                                                                                                     ----------------
+[spec]  ant build in project3                                                                                                      BUILD SUCCESSFUL
+
+[self] controller start                                                                                          "Added load balancer instance" for both virtual IPs
+
+[self] pingall with load balancer running                                                                                         0% dropped (30/30)
+
+[self] dump-flows s1 before any curl                                                                       table 0: arp -> CONTROLLER, tcp to each VIP -> CONTROLLER (prio 2), catch-all -> 
+                                                                                                                                goto_table:1 (prio 1); table 1: routes 
+                
+[spec]  h1 curl 10.0.100.1, 4 times                                                                                                 h2, h3, h2, h3
+
+[spec]  h1 curl 10.0.110.1, 4 times                                                                                                 h4, h6, h4, h6
+
+[self] controller log during curl                                                                            "Sending ARP reply 10.0.100.1 -> 00:00:01:00:00:01"; "New connection ...
+                                                                                                                             assigned to 10.0.0.2/3/4/6"
+
+[self] h1 arp -n                                                                                                10.0.100.1 -> 00:00:01:00:00:01, 10.0.110.1 -> 00:00:01:10:00:01
+
+[self] dump-flows s1 right after a curl                                                                    two priority-3 rules with idle_timeout=20: set eth_dst/ip_dst to 10.0.0.2 +
+                                                                                                             goto_table:1, and set eth_src/ip_src to the virtual MAC/IP + goto_table:1
+
+[self] dump-flows s1 after 25 s idle                                                                                          connection rules gone (idle timeout)
+
+[spec]  tcpdump on h2-eth0 and h3-eth0 during curl                                                      servers see 10.0.0.1.x > 10.0.0.2.80 and 10.0.0.1.x > 10.0.0.3.80: SYN, SYN-ACK,                        
+                                                                                                                       ACK, HTTP GET - virtual IP rewritten before the server  
+
+[self] TCP reset: h1 nc to 10.0.100.1, idle 25 s, then send a request                                        "Sending TCP reset to 10.0.0.1:52747" in the controller log for the same port;
+                                                                                                                                      no page returned 
+
+Each curl takes about 1 s: the controller does not forward the first SYN, so the client retransmits it and the retransmission matches the new rule.
+
+3.2 Problem found: modules not loading
+--------------------------------------
+- java -jar FloodlightWithApps.jar -cf loadbalancer.prop failed with "Provider edu.brown.cs.sdn.apps.sps.ShortestPathSwitching not found" and "Module edu.wisc.cs.sdn.apps.util.ArpServer not found"
+
+- Cause: Floodlight finds modules through the service list in floodlight-plus/src/main/resources/META-INF/services/net.floodlightcontroller.core.module.IFloodlightModule. project3 was
+first linked to the Part 3 floodlight-plus, whose list only had the edu.brown modules. (A first copy attempt also copied a symlink instead of the folder; cp -rL fixed that)
+
+- Fix: gave project3 its own copy of floodlight-plus, changed the list to the three edu.wisc modules, rebuilt with ant. The Part 3 setup was left untouched.
